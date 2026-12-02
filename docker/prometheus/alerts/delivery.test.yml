@@ -1,0 +1,111 @@
+# promtool unit tests: promtool test rules /a/delivery.test.yml
+rule_files: [delivery.yml]
+evaluation_interval: 1m
+tests:
+  - name: a missing next-month partition pages after an hour
+    interval: 1m
+    input_series:
+      - series: 'rider_location_partitions_ahead{instance="a"}'
+        values: "2x30 0x120"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RiderLocationPartitionMissing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: RiderLocationPartitionMissing
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: RiderLocationPartitionMissing
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: {summary: "rider_locations has no partition for next month (job delivery.location_partitions)", runbook: "docs/FAILURE_MODES.md#rider-location-partition-missing"}}]
+  - name: a burst of rider cash variances warns; a few do not
+    interval: 1m
+    input_series:
+      - series: 'rider_cash_variance_total{direction="SHORT",instance="a"}'
+        values: "0+0x30 0+1x60"
+      - series: 'rider_cash_variance_total{direction="OVER",instance="a"}'
+        values: "0x90"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: RiderCashVarianceSpike
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: RiderCashVarianceSpike
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "More than 5 rider cash deposit variances in the last hour", runbook: "docs/FAILURE_MODES.md#rider-cash-variance-spike"}}]
+  - name: cash held too long warns after two hours
+    interval: 1m
+    input_series:
+      - series: 'riders_cash_held_too_long{instance="a"}'
+        values: "0x30 3x180"
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: RiderCashHeldTooLong
+        exp_alerts: []
+      - eval_time: 180m
+        alertname: RiderCashHeldTooLong
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "Riders have held cash-on-delivery longer than allowed (job delivery.cash_aging)", runbook: "docs/FAILURE_MODES.md#rider-cash-held-too-long"}}]
+  - name: rider cash drift pages
+    interval: 1m
+    input_series:
+      - series: 'rider_cash_drift{instance="a"}'
+        values: "0x10 1x20"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RiderCashDrift
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RiderCashDrift
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: {summary: "Rider cash balances disagree with the ledger (job delivery.cash_verify)", runbook: "docs/FAILURE_MODES.md#rider-cash-drift"}}]
+  - name: rider earnings drift pages
+    interval: 1m
+    input_series:
+      - series: 'rider_earnings_drift{instance="a"}'
+        values: "0x10 2x20"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RiderEarningsDrift
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RiderEarningsDrift
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: {summary: "Rider earnings disagree with the ledger or the rate cards (job delivery.earnings_verify)", runbook: "docs/FAILURE_MODES.md#rider-earnings-drift"}}]
+  - name: deliveries waiting over an hour for a rate card warn; a short wait does not
+    interval: 1m
+    input_series:
+      - series: 'rider_earnings_pending_oldest_seconds{instance="a"}'
+        values: "0x10 600+60x50 3700+60x40"
+    alert_rule_test:
+      - eval_time: 55m
+        alertname: RiderEarningsWaitingForCard
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: RiderEarningsWaitingForCard
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: RiderEarningsWaitingForCard
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "Riders have deliveries waiting over an hour for a rate card (publish one for the outlet)", runbook: "docs/FAILURE_MODES.md#rider-earnings-waiting-for-card"}}]
+  - name: payout lines without the bank's answer warn after 15 minutes; a short gap does not
+    interval: 1m
+    input_series:
+      - series: 'rider_payout_lines_stuck{instance="a"}'
+        values: "0x10 3x5 0x5 2x30"
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: RiderPayoutStuck
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: RiderPayoutStuck
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: RiderPayoutStuck
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "Approved rider payouts have had no answer from the bank for over an hour (job delivery.payouts_send)", runbook: "docs/FAILURE_MODES.md#rider-payout-stuck"}}]
+  - name: a burst of refused payouts warns; a few do not
+    interval: 1m
+    input_series:
+      - series: 'rider_payout_lines_total{instance="a",outcome="failed"}'
+        values: "0x10 2x20 2+1x10"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: RiderPayoutFailures
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: RiderPayoutFailures
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "The bank refused more than 3 rider payouts in the last hour", runbook: "docs/FAILURE_MODES.md#rider-payout-failures"}}]

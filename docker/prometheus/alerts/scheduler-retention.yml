@@ -1,0 +1,81 @@
+# Alert rules for the scheduler (ADR 0016), retention (ADR 0017) and the DLQ ledger (ADR 0015).
+# Validate: docker run --rm -v "$PWD/docker/prometheus/alerts:/a:ro" --entrypoint promtool prom/prometheus:v3.13.4 check rules /a/scheduler-retention.yml
+# Gauges are exported by EVERY replica (a standby exports its defaults), so rules aggregate with sum()/max().
+groups:
+  - name: scheduler
+    rules:
+      - alert: SchedulerNoLeader
+        # No replica holds the lock (or no scheduler is scraped at all). Frozen-leader bound T + R + B = 13 s.
+        expr: (sum(scheduler_is_leader) or vector(0)) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "No scheduler leader for 1 minute: maintenance jobs are not running"
+          runbook: "docs/FAILURE_MODES.md#scheduler-no-leader"
+      - alert: SchedulerTwoLeaders
+        # Should be impossible (one advisory lock); runs stay fenced anyway (unique slot + epoch).
+        expr: sum(scheduler_is_leader) > 1
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "More than one scheduler reports leadership (check SCHEDULER_DATABASE_URL: a pooler?)"
+      - alert: SchedulerJobFailingRepeatedly
+        expr: max by (job_name) (scheduler_job_consecutive_failures) >= 3
+        labels: {severity: warning}
+        annotations:
+          summary: "Scheduled job {{ $labels.job_name }} failed {{ $value }} runs in a row (scheduler_runs.error)"
+      - alert: SchedulerMissedRuns
+        expr: sum by (job_name) (increase(scheduler_missed_runs_total[1h])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Job {{ $labels.job_name }} missed slots (leader gap longer than its grace)"
+      - alert: SchedulerHeartbeatFlapping
+        expr: sum(increase(scheduler_heartbeat_failures_total[15m])) > 3
+        labels: {severity: warning}
+        annotations:
+          summary: "Scheduler leaders keep stepping down (slow DB, network, or a pause-prone host)"
+      - alert: SchedulerJobLagHigh
+        expr: histogram_quantile(0.95, sum by (job_name, le) (rate(scheduler_job_lag_seconds_bucket[1h]))) > 60
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "Job {{ $labels.job_name }} starts > 60 s after its slot (p95)"
+
+  - name: retention
+    rules:
+      - alert: RetentionDedupeInvariantViolated
+        # The broker can redeliver records for longer than processed_events / high-water / DLQ ledger are kept.
+        # max(): a standby exports 0 until it runs the check; the leader refreshes it every 10 min.
+        expr: max(retention_dedupe_invariant_ok) == 0
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "Dedupe retention shorter than a topic's real record lifetime: guarded prunes are REFUSED"
+          runbook: "docs/adr/0017-retention-and-pruning.md#the-invariant"
+      - alert: RetentionPruneRefused
+        expr: sum by (table, reason) (increase(retention_refused_total[2h])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Prune of {{ $labels.table }} refused ({{ $labels.reason }}): the table keeps growing"
+
+  - name: dlq
+    rules:
+      - alert: DlqUnresolvedOld
+        expr: max by (topic) (kafka_dlq_oldest_unresolved_age_seconds) > 86400
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.topic }} has a dead letter unresolved for over a day (replay or acknowledge it)"
+      - alert: DlqUnresolvedNearExpiry
+        # DLQ retention is 14 d: after that the message itself is gone from Kafka. Act before day 10.
+        expr: max by (topic) (kafka_dlq_oldest_unresolved_age_seconds) > 10 * 86400
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.topic }}: an unresolved dead letter is 10 days old (Kafka drops it at 14 d)"
+
+  - name: coupons
+    rules:
+      - alert: CouponCounterDrift
+        expr: max(coupon_counter_drift) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} coupons' counters differ from a recount (scripts/verify_coupon_counters.py --fix)"

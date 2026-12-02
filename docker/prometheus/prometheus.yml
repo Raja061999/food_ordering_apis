@@ -1,0 +1,40 @@
+# Dev scrape config. The `api` target stays DOWN until the app exposes /metrics (SPEC 2.3, later phase).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts/scheduler-retention.yml  # alerts/*.test.yml are promtool unit tests, not rules
+  - /etc/prometheus/alerts/checkout.yml
+  - /etc/prometheus/alerts/inventory.yml
+  - /etc/prometheus/alerts/payments.yml  # 6a (was missing from this list)
+  - /etc/prometheus/alerts/delivery.yml  # 9b / 9c (was missing from this list)
+  - /etc/prometheus/alerts/notifications.yml  # 10a-1
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+  - job_name: jaeger
+    static_configs:
+      - targets: ["jaeger:8888"]
+  - job_name: api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
+  # Worker processes (run on the host): media worker, Kafka monitor (lag + DLQ ledger), scheduler (2 replicas: the
+  # second one on SCHEDULER_METRICS_PORT=59105 when run locally).
+  - job_name: workers
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "host.docker.internal:59102"
+          - "host.docker.internal:59103"
+          - "host.docker.internal:59104"
+          - "host.docker.internal:59105"
+          - "host.docker.internal:59106"  # 7a: kitchen worker (kitchen-kot consumer)
+          - "host.docker.internal:59107"  # 7b: live relay (Kafka -> Redis pub/sub)
+          - "host.docker.internal:59108"  # 7c-2: billing worker (invoicing consumer)
+          - "host.docker.internal:59109"  # 8a: inventory worker (inventory-deduct consumer)
+          - "host.docker.internal:59110"  # 9a: delivery worker (dispatch, earnings, payouts; was missing)
+          - "host.docker.internal:59111"  # 10a-1: notifications worker (one consumer group per channel)

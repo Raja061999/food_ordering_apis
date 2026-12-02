@@ -1,0 +1,26 @@
+{
+  "identities": [
+    {
+      "name": "food-dev",
+      "credentials": [
+        {
+          "accessKey": "food-dev-access",
+          "secretKey": "food-dev-secret-change-me"
+        }
+      ],
+      "actions": [
+        "Admin",
+        "Read",
+        "Write",
+        "List",
+        "Tagging"
+      ]
+    },
+    {
+      "name": "anonymous",
+      "actions": [
+        "Read:food-media-public"
+      ]
+    }
+  ]
+}

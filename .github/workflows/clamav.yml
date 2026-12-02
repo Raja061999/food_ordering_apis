@@ -1,0 +1,67 @@
+# Every `scan`-marked test against a real clamd: the VirusScanner contract (mock + ClamAV) and the media pipeline's
+# real-ClamAV rejection (needs Postgres + S3 too). Separate from the main CI (which deselects `scan`) because clamd
+# needs ~1.2 GB and downloads ~300 MB of signatures on start.
+# REQUIRE_CLAMAV=1 / REQUIRE_DB=1: an unreachable clamd or database FAILS the job (never a silent skip).
+name: clamav-contract
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # nightly 03:17 UTC
+  workflow_dispatch: {}
+
+jobs:
+  scanner-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgis/postgis:15-3.5
+        env:
+          POSTGRES_USER: food
+          POSTGRES_PASSWORD: food
+          POSTGRES_DB: food
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U food -d food" --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      REQUIRE_CLAMAV: "1"
+      REQUIRE_DB: "1"
+      CLAMAV_HOST: localhost
+      CLAMAV_PORT: "53310"
+      ENV: test
+      DATABASE_URL: postgresql+asyncpg://food_app:food_app@localhost:5432/food
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://food:food@localhost:5432/food
+      JWT_ALGORITHM: HS256
+      JWT_HS_SECRETS: '{"customer": {"ci-cust": "ci-customer-secret-ci-customer-secret-00"}, "admin": {"ci-adm": "ci-admin-secret-ci-admin-secret-ci-admin-00"}}'
+      JWT_CUSTOMER_ACTIVE_KID: ci-cust
+      JWT_ADMIN_ACTIVE_KID: ci-adm
+      OTP_PEPPER_KEYS: '{"ci": "ci-pepper-ci-pepper-ci-pepper-ci-pepper-00"}'
+      OTP_PEPPER_ACTIVE_ID: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - name: clamd (same config as the compose `scan` profile)
+        run: |
+          docker run -d --name clamav -p 53310:3310 \
+            -v "$PWD/docker/clamav/clamd.conf:/etc/clamav/clamd.conf:ro" clamav/clamav:1.4
+          for i in $(seq 1 120); do docker exec clamav clamdcheck.sh >/dev/null 2>&1 && break; sleep 5; done
+          docker exec clamav clamdcheck.sh
+      - name: Database roles + extensions (same script as docker-compose)
+        env:
+          PGPASSWORD: food
+        run: psql -h localhost -U food -d food -v ON_ERROR_STOP=1 -f docker/postgres/init/01-roles-and-extensions.sql
+      - name: S3-compatible storage (SeaweedFS, same image + config as docker-compose)
+        run: |
+          docker run -d --name s3 -p 58333:8333 \
+            -v "$PWD/docker/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro" \
+            chrislusf/seaweedfs:4.48 server -dir=/data -ip.bind=0.0.0.0 \
+            -master.volumeSizeLimitMB=256 -volume.max=200 -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
+          for i in $(seq 1 60); do curl -sf http://localhost:58333/healthz && break; sleep 1; done
+      - name: Every `scan` test (VirusScanner contract on mock + ClamAV, media pipeline with real ClamAV)
+        run: uv run pytest -rs -m scan
+      - name: clamd logs on failure
+        if: failure()
+        run: docker logs clamav | tail -100

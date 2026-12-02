@@ -1,0 +1,235 @@
+# Full local stack, split into PROFILES so a constrained machine runs only what a phase needs.
+#   core          postgres (PostGIS), redis, s3 (SeaweedFS, S3-compatible)  ~0.6 GB
+#   messaging     kafka (KRaft), kafka-ui                                    ~1.0 GB
+#   search        opensearch                                                 ~1.2 GB
+#   observability jaeger, prometheus, grafana                                ~0.5 GB
+#   scan          clamav (clamd; app VIRUS_SCANNER=clamav, CLAMAV_PORT=53310)   ~1.2 GB
+# Measured numbers: README.md. Select with COMPOSE_PROFILES (default "core" via .env) or --profile.
+# Host ports use the 5xxxx range to avoid clashing with locally installed services.
+name: food-ordering-api
+
+x-healthcheck: &healthcheck
+  interval: 5s
+  timeout: 5s
+  retries: 30
+  start_period: 10s
+
+services:
+  # ------------------------------------------------------------------ core
+  postgres:
+    profiles: [core]
+    build: ./docker/postgres
+    image: food-ordering-api/postgres:15-postgis3
+    environment:
+      POSTGRES_USER: food
+      POSTGRES_PASSWORD: food
+      POSTGRES_DB: food
+    command:
+      - postgres
+      # PERF/SPEC 2.4: both libraries must be preloaded at server start.
+      - -c
+      - shared_preload_libraries=pg_stat_statements,auto_explain
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - pg_stat_statements.max=10000
+      - -c
+      - track_io_timing=on
+      - -c
+      - log_min_duration_statement=200
+      # auto_explain logs the plan of any statement slower than 500 ms (dev: with ANALYZE + BUFFERS).
+      - -c
+      - auto_explain.log_min_duration=500ms
+      - -c
+      - auto_explain.log_analyze=on
+      - -c
+      - auto_explain.log_buffers=on
+      - -c
+      - auto_explain.log_format=json
+      - -c
+      - log_lock_waits=on
+      - -c
+      - deadlock_timeout=1s
+      - -c
+      - max_connections=200
+    ports:
+      - "${POSTGRES_HOST_PORT:-55432}:5432"
+    volumes:
+      # New volume name: the 1a volume was initialised by the Alpine image (musl collation); never mix the two.
+      - pgdata15gis:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "pg_isready -U food -d food"]
+
+  redis:
+    profiles: [core]
+    image: redis:7-alpine
+    # RULE: Redis is cache/limits/locks only, never a queue. No persistence needed for that in dev.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb",
+              "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "${REDIS_HOST_PORT:-56379}:6379"
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "redis-cli", "ping"]
+
+  s3:
+    profiles: [core]
+    # SeaweedFS replaces MinIO (MinIO no longer publishes community images). Used only via the
+    # StorageProvider adapter (Phase 3), so swapping to AWS S3 or another S3-compatible store is config-only.
+    # Every bucket is a SeaweedFS collection that grows ~7 volumes; volume.max=20 ran out at 3 buckets
+    # ("No writable volumes" -> InternalError). Volumes are not preallocated, so a high cap costs no disk.
+    image: chrislusf/seaweedfs:4.48
+    command: >
+      server -dir=/data -ip.bind=0.0.0.0
+      -master.volumeSizeLimitMB=256 -volume.max=200
+      -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
+    ports:
+      - "${S3_HOST_PORT:-58333}:8333"
+    volumes:
+      - s3data:/data
+      - ./docker/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz || exit 1"]
+
+  # ------------------------------------------------------------------ scan (optional)
+  clamav:
+    profiles: [scan]
+    # clamav/clamav is amd64-only; the official -debian variant is multi-arch (native arm64).
+    image: clamav/clamav-debian:1.4
+    restart: unless-stopped
+    ports:
+      - "${CLAMAV_HOST_PORT:-53310}:3310"
+    volumes:
+      - clamavdb:/var/lib/clamav
+      - ./docker/clamav/clamd.conf:/etc/clamav/clamd.conf:ro
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "clamdcheck.sh"]
+      start_period: 180s  # first start downloads the signature database (~300 MB)
+
+  # ------------------------------------------------------------------ messaging
+  kafka:
+    profiles: [messaging]
+    image: apache/kafka:3.9.1
+    environment:
+      # Single KRaft node acting as broker + controller. Production: 3 brokers, RF=3, min.insync.replicas=2.
+      CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:${KAFKA_HOST_PORT:-59092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # RULE: topics are created explicitly (scripts/kafka_create_topics.py), never by a typo'd producer.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_HEAP_OPTS: "-Xms384m -Xmx512m"
+    ports:
+      - "${KAFKA_HOST_PORT:-59092}:9094"
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      <<: *healthcheck
+      start_period: 20s
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+
+  kafka-ui:
+    profiles: [messaging]
+    image: kafbat/kafka-ui:v1.5.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      JAVA_OPTS: "-Xms128m -Xmx256m"
+    ports:
+      - "${KAFKA_UI_HOST_PORT:-58080}:8080"
+    healthcheck:
+      <<: *healthcheck
+      start_period: 20s
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/actuator/health || exit 1"]
+
+  # ------------------------------------------------------------------ search
+  opensearch:
+    profiles: [search]
+    image: opensearchproject/opensearch:2.19.2
+    environment:
+      discovery.type: single-node
+      bootstrap.memory_lock: "false"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+      # Dev only: no TLS/auth. Production uses the security plugin (docs/THREAT_MODEL.md).
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    ports:
+      - "${OPENSEARCH_HOST_PORT:-59200}:9200"
+    volumes:
+      - osdata:/usr/share/opensearch/data
+    healthcheck:
+      <<: *healthcheck
+      start_period: 30s
+      test: ["CMD-SHELL", "curl -fs 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=2s' >/dev/null"]
+
+  # ------------------------------------------------------------------ observability
+  jaeger:
+    profiles: [observability]
+    image: jaegertracing/jaeger:2.21.0
+    # Default all-in-one config: OTLP gRPC 4317 / HTTP 4318, UI 16686, in-memory storage (dev).
+    ports:
+      - "${JAEGER_UI_HOST_PORT:-56686}:16686"
+      - "${OTLP_GRPC_HOST_PORT:-54317}:4317"
+      - "${OTLP_HTTP_HOST_PORT:-54318}:4318"
+    healthcheck:
+      <<: *healthcheck
+      # healthcheckv2 extension of the default all-in-one config
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:13133/status || exit 1"]
+
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:v3.13.4
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${PROMETHEUS_HOST_PORT:-59090}:9090"
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./docker/prometheus/alerts:/etc/prometheus/alerts:ro
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9090/-/healthy || exit 1"]
+
+  grafana:
+    profiles: [observability]
+    image: grafana/grafana:13.0.10
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin  # dev only
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    ports:
+      - "${GRAFANA_HOST_PORT:-53000}:3000"
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/health || exit 1"]
+
+volumes:
+  clamavdb:
+  pgdata15gis:
+  s3data:
+  kafkadata:
+  osdata:

@@ -1,0 +1,24 @@
+# Alert rules for the notification pipeline (10a-1, ADR 0048).
+# Validate: docker run --rm -v "$PWD/docker/prometheus/alerts:/a:ro" --entrypoint promtool prom/prometheus:v3.13.4 check rules /a/notifications.yml
+groups:
+  - name: notifications
+    rules:
+      - alert: NotificationsStuck
+        # Deliveries QUEUED / SENDING for over NOTIFICATION_STUCK_MINUTES (gauge from the 5-minute
+        # notifications.stuck_check job): the outbox publisher or a channel's consumer group is down or far behind.
+        # Nothing is lost (the commands are in the outbox / Kafka); stale ones will EXPIRE instead of going out late.
+        expr: max by (channel) (notification_deliveries_stuck) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.channel }} notifications have been waiting over 10 minutes (outbox publisher / notifications worker)"
+          runbook: "docs/FAILURE_MODES.md#notifications-stuck"
+      - alert: NotificationProviderFailing
+        # A channel's provider gave no answer or refused a lot in 15 minutes: retries are running (or the breaker is
+        # open). Commands that run out of tiers end FAILED (RETRIES_EXHAUSTED) in the DLQ, replayable.
+        expr: sum by (channel) (increase(notification_deliveries_total{outcome=~"unknown|released|failed"}[15m])) > 20
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The {{ $labels.channel }} provider failed more than 20 sends in 15 minutes"
+          runbook: "docs/FAILURE_MODES.md#notification-provider-failing"

@@ -1,0 +1,41 @@
+# promtool unit tests: promtool test rules /a/scheduler-retention.test.yml
+rule_files: [scheduler-retention.yml]
+evaluation_interval: 15s
+tests:
+  - name: no leader after a failover gap, then a new leader resolves it
+    interval: 15s
+    input_series:
+      - series: 'scheduler_is_leader{instance="a",lock="scheduler"}'
+        values: "1 1 0 0 0 0 0 0 0 0"
+      - series: 'scheduler_is_leader{instance="b",lock="scheduler"}'
+        values: "0 0 0 0 0 0 0 0 1 1"
+    alert_rule_test:
+      - eval_time: 1m45s
+        alertname: SchedulerNoLeader
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: {summary: "No scheduler leader for 1 minute: maintenance jobs are not running", runbook: "docs/FAILURE_MODES.md#scheduler-no-leader"}}]
+      - eval_time: 2m15s
+        alertname: SchedulerNoLeader
+        exp_alerts: []
+  - name: a standby's default 0 does not fire the invariant alert; a real violation does
+    interval: 1m
+    input_series:
+      - series: 'retention_dedupe_invariant_ok{instance="leader"}'
+        values: "1x20 0x20"
+      - series: 'retention_dedupe_invariant_ok{instance="standby"}'
+        values: "0x40"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: RetentionDedupeInvariantViolated
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: RetentionDedupeInvariantViolated
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: {summary: "Dedupe retention shorter than a topic's real record lifetime: guarded prunes are REFUSED", runbook: "docs/adr/0017-retention-and-pruning.md#the-invariant"}}]
+  - name: three failures in a row
+    interval: 1m
+    input_series:
+      - series: 'scheduler_job_consecutive_failures{instance="a",job_name="retention.processed_events"}'
+        values: "0 1 2 3"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SchedulerJobFailingRepeatedly
+        exp_alerts: [{exp_labels: {severity: warning, job_name: retention.processed_events}, exp_annotations: {summary: "Scheduled job retention.processed_events failed 3 runs in a row (scheduler_runs.error)"}}]

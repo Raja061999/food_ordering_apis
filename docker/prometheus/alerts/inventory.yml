@@ -1,0 +1,45 @@
+# Alert rules for inventory (8c-2, ADR 0037): the expiry watch, expired stock nobody was told about, the books.
+# Validate: docker run --rm -v "$PWD/docker/prometheus/alerts:/a:ro" --entrypoint promtool prom/prometheus:v3.13.4 check rules /a/inventory.yml
+# Gauges are exported by EVERY replica (a standby exports 0), so rules aggregate with max()/sum().
+groups:
+  - name: inventory
+    rules:
+      - alert: InventoryExpiryWatchFailing
+        # Hourly job: two failed runs in a row = two hours without expiry alerts.
+        expr: max(scheduler_job_consecutive_failures{job_name="inventory.expiry_watch"}) >= 2
+        labels: {severity: warning}
+        annotations:
+          summary: "inventory.expiry_watch failed {{ $value }} runs in a row: expiring stock is not being alerted"
+          runbook: "docs/FAILURE_MODES.md#inventory-expiry-watch"
+      - alert: InventoryExpiredUnalerted
+        # After a run every expired batch with stock left has its EXPIRED alert (a row locked by a deduction is
+        # skipped once and caught next hour). Still > 0 across three runs = the job is not getting through.
+        expr: max(inventory_expiry_unalerted_expired_batches) > 0
+        for: 3h
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} expired batch(es) with stock left have had no EXPIRED alert for 3 hours"
+          runbook: "docs/FAILURE_MODES.md#inventory-expiry-watch"
+      - alert: InventoryUnbatchedDrift
+        # on_hand differs from the batches: every movement writes both under one lock, so this is a bug.
+        expr: max(inventory_unbatched_drift_items) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} stock row(s) disagree with their batches (scripts/verify_inventory.py)"
+          runbook: "docs/FAILURE_MODES.md#inventory-unbatched-drift"
+      - alert: MenuOverlayDrift
+        # 8c-3b: a cached menu overlay differs from a fresh compute: a stock / recipe write missed its bump (a bug), or
+        # a bump was lost after commit. Self-heals within STOCK_OVERLAY_CACHE_TTL_S; kill menu.stock_overlay_cache if
+        # it repeats.
+        expr: max(overlay_drift) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} outlet(s) served a stale cached menu overlay (scripts/verify_menu_overlay.py)"
+          runbook: "docs/FAILURE_MODES.md#menu-overlay-drift"
+      - alert: InventoryExpiredStockCooked
+        # The last-resort path: a hold placed before its batch's use-by midnight outlived the usable stock.
+        expr: sum(increase(inventory_expired_consumed_total[1d])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} unit(s) were cooked from an expired batch in 24 h (orders held over midnight)"
+          runbook: "docs/adr/0037-expiry-par-valuation.md"

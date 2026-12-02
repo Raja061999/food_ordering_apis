@@ -1,0 +1,41 @@
+# Alert rules for payments and refunds (6a, ADR 0026 / 0027).
+# Validate: docker run --rm -v "$PWD/docker/prometheus/alerts:/a:ro" --entrypoint promtool prom/prometheus:v3.13.4 check rules /a/payments.yml
+groups:
+  - name: payments
+    rules:
+      - alert: RefundsFailing
+        # The provider refused or failed a refund: the amount is owed again and retried by a NEW refund row.
+        expr: sum(increase(refund_outcomes_total{outcome="failed"}[30m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} refund(s) failed at the provider in 30 minutes (retried automatically, up to 3 per order)"
+          runbook: "docs/adr/0027-refunds.md"
+      - alert: RefundsBlocked
+        # An order / late capture whose refund failed REFUND_MAX_FAILURES times: no more automatic tries.
+        expr: sum(increase(refund_outcomes_total{outcome="blocked"}[15m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "A refund is blocked after repeated failures: a human must refund it (GET /admin/payments/refunds?status=FAILED)"
+          runbook: "docs/FAILURE_MODES.md"
+      - alert: RefundsWrongProvider
+        # A refund for money taken by a provider that is no longer configured (a provider switch): it waits.
+        expr: sum(increase(refund_outcomes_total{outcome="wrong_provider"}[15m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "Refunds are waiting for a payment provider that is not configured here (provider switch?)"
+          runbook: "docs/adr/0027-refunds.md"
+      - alert: WalletLedgerDrift
+        # 6b: the daily verification found a balance that is not the sum of its lines, an unbalanced entry or a
+        # ledger that does not sum to 0. Money is wrong somewhere: page.
+        expr: max(wallet_ledger_drift) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "The wallet ledger verification found {{ $value }} problem(s): run scripts/verify_wallet.py"
+          runbook: "docs/adr/0028-wallet-ledger.md"
+      - alert: PaymentWebhookBadSignatures
+        # A few can be a secret rotated on one side only; a stream is someone forging webhooks.
+        expr: sum(increase(payment_webhooks_total{outcome="bad_signature"}[10m])) > 5
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} webhooks with a bad signature in 10 minutes (secret rotation half done, or forgery)"
+          runbook: "docs/adr/0026-payments-razorpay-webhooks.md"

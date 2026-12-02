@@ -1,0 +1,65 @@
+# promtool unit tests: promtool test rules /a/inventory.test.yml
+rule_files: [inventory.yml]
+evaluation_interval: 15s
+tests:
+  - name: one failed expiry run is quiet; two in a row warn
+    interval: 1m
+    input_series:
+      - series: 'scheduler_job_consecutive_failures{instance="a",job_name="inventory.expiry_watch"}'
+        values: "0x3 1x3 2x3"
+      - series: 'scheduler_job_consecutive_failures{instance="b",job_name="inventory.expiry_watch"}'
+        values: "0x9"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: InventoryExpiryWatchFailing
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: InventoryExpiryWatchFailing
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "inventory.expiry_watch failed 2 runs in a row: expiring stock is not being alerted", runbook: "docs/FAILURE_MODES.md#inventory-expiry-watch"}}]
+  - name: a backlog cleared by the next run is quiet; one that stays 3 hours warns
+    interval: 5m
+    input_series:
+      - series: 'inventory_expiry_unalerted_expired_batches{instance="a"}'
+        values: "1 0x6 2x60"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: InventoryExpiredUnalerted
+        exp_alerts: []
+      - eval_time: 3h
+        alertname: InventoryExpiredUnalerted
+        exp_alerts: []
+      - eval_time: 4h
+        alertname: InventoryExpiredUnalerted
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "2 expired batch(es) with stock left have had no EXPIRED alert for 3 hours", runbook: "docs/FAILURE_MODES.md#inventory-expiry-watch"}}]
+  - name: drift pages at once; expired stock cooked warns
+    interval: 1m
+    input_series:
+      - series: 'inventory_unbatched_drift_items{instance="a"}'
+        values: "0 0 1 1"
+      - series: 'inventory_expired_consumed_total{instance="a"}'
+        values: "0 0 0 100 100"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: InventoryUnbatchedDrift
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: InventoryUnbatchedDrift
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: {summary: "1 stock row(s) disagree with their batches (scripts/verify_inventory.py)", runbook: "docs/FAILURE_MODES.md#inventory-unbatched-drift"}}]
+      - eval_time: 2m
+        alertname: InventoryExpiredStockCooked
+        exp_alerts: []
+  - name: menu overlay drift warns at once and clears
+    interval: 1m
+    input_series:
+      - series: 'overlay_drift{instance="a"}'
+        values: "0 1 0"
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: MenuOverlayDrift
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: MenuOverlayDrift
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "1 outlet(s) served a stale cached menu overlay (scripts/verify_menu_overlay.py)", runbook: "docs/FAILURE_MODES.md#menu-overlay-drift"}}]
+      - eval_time: 2m
+        alertname: MenuOverlayDrift
+        exp_alerts: []

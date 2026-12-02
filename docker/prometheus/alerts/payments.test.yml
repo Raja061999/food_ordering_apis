@@ -1,0 +1,62 @@
+# promtool unit tests: promtool test rules /a/payments.test.yml
+rule_files: [payments.yml]
+evaluation_interval: 15s
+tests:
+  - name: a failed refund warns; a blocked one pages; succeeded ones are silent
+    interval: 1m
+    input_series:
+      - series: 'refund_outcomes_total{instance="s",kind="ORDER",outcome="succeeded"}'
+        values: "0+3x20"
+      - series: 'refund_outcomes_total{instance="s",kind="ORDER",outcome="failed"}'
+        values: "0x5 1x15"
+      - series: 'refund_outcomes_total{instance="s",kind="ORDER",outcome="blocked"}'
+        values: "0x10 1x10"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: RefundsFailing
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: RefundsFailing
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "1 refund(s) failed at the provider in 30 minutes (retried automatically, up to 3 per order)", runbook: "docs/adr/0027-refunds.md"}}]
+      - eval_time: 9m
+        alertname: RefundsBlocked
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: RefundsBlocked
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: {summary: "A refund is blocked after repeated failures: a human must refund it (GET /admin/payments/refunds?status=FAILED)", runbook: "docs/FAILURE_MODES.md"}}]
+  - name: a handful of bad signatures is noise; a stream warns
+    interval: 1m
+    input_series:
+      - series: 'payment_webhooks_total{instance="a",provider="razorpay",outcome="bad_signature"}'
+        values: "0 2 4 5 20"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PaymentWebhookBadSignatures
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PaymentWebhookBadSignatures
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "20 webhooks with a bad signature in 10 minutes (secret rotation half done, or forgery)", runbook: "docs/adr/0026-payments-razorpay-webhooks.md"}}]
+  - name: a refund waiting for an unconfigured provider pages
+    interval: 1m
+    input_series:
+      - series: 'refund_outcomes_total{instance="s",kind="any",outcome="wrong_provider"}'
+        values: "0 0 1 2"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RefundsWrongProvider
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: RefundsWrongProvider
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: {summary: "Refunds are waiting for a payment provider that is not configured here (provider switch?)", runbook: "docs/adr/0027-refunds.md"}}]
+  - name: any wallet ledger drift pages
+    interval: 1m
+    input_series:
+      - series: 'wallet_ledger_drift{instance="s"}'
+        values: "0 0 2"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: WalletLedgerDrift
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: WalletLedgerDrift
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: {summary: "The wallet ledger verification found 2 problem(s): run scripts/verify_wallet.py", runbook: "docs/adr/0028-wallet-ledger.md"}}]

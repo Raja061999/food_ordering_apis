@@ -1,0 +1,115 @@
+[project]
+name = "food-ordering-api"
+version = "0.1.0"
+description = "Multi-outlet packaged-food ordering + management backend (FastAPI). API only."
+readme = "docs/SPEC.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic[email]>=2.9",
+    "pydantic-settings>=2.6",
+    "sqlalchemy[asyncio]>=2.0.36,<2.1",
+    "asyncpg>=0.30",
+    "redis>=5.2",
+    "structlog>=24.4",
+    "orjson>=3.10",
+    "alembic>=1.20.0",
+    "aiokafka[lz4]>=0.14.0",
+    "httpx>=0.28.1",
+    "opentelemetry-api>=1.45.0",
+    "opentelemetry-sdk>=1.45.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.45.0",
+    "opentelemetry-instrumentation-sqlalchemy>=0.66b0",
+    "opentelemetry-instrumentation-redis>=0.66b0",
+    "opentelemetry-instrumentation-httpx>=0.66b0",
+    "opentelemetry-instrumentation-aiokafka>=0.66b0",
+    "pyjwt[crypto]>=2.15.1",
+    "argon2-cffi>=25.1.0",
+    "prometheus-client>=0.26.0",
+    "geoalchemy2>=0.20.0",
+    "aioboto3>=15.5.0",
+    "pillow>=12.3.0",
+]
+
+[dependency-groups]
+# The tools that judge the code (lint, format, types, the test runner and its plugins) are PINNED EXACTLY: a new
+# ruff / mypy release can change a verdict (9c-2a: mypy 2.3.1 flagged alembic/env.py), so upgrading one is its own
+# reviewed change (bump here, `uv lock`, fix what it reports), never a side effect of `uv lock --upgrade`.
+dev = [
+    "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
+    "httpx>=0.28",
+    "asgi-lifespan>=2.1",
+    "aiosqlite>=0.20",
+    "fakeredis[lua]>=2.26",
+    "ruff==0.16.9",
+    "mypy==2.3.1",
+    "faker>=40.40.0",
+    "types-aiobotocore[s3]>=3.9.2",
+    "hypothesis==6.168.3",
+    "pytest-timeout==2.4.0",
+    "websockets>=13",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = ["docs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "ASYNC", "S", "SIM", "RUF", "PL", "T20", "BLE"]
+ignore = [
+    "PLR0913",  # FastAPI factories legitimately take many keyword args
+    "PLR2004",  # magic values in comparisons are fine for HTTP status codes
+    "PLR0917",  # positional-arg count is dictated by SQLAlchemy event signatures
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "PLR2004", "S105", "S106"]
+"examples/**" = ["T201", "N999"]  # demos print; NN_name.py is the spec'd naming
+"scripts/**" = ["T201", "INP001"]  # CLI scripts print; not a package
+"alembic/**" = ["INP001"]
+# identifiers + predicates come from the code registry (retention.policies.policies()), never from input
+"app/retention/policies.py" = ["S608"]
+"tests/infra/**" = ["S603", "S607", "ASYNC221"]  # tests shell out to alembic / scripts on purpose
+"app/common/static_data/error_codes.py" = ["S105"]
+"app/common/static_data/auth.py" = ["S105"]  # "RESET_PASSWORD" is an OTP purpose, not a secret  # "TOKEN_EXPIRED" etc. are error codes, not secrets
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["app", "tests", "examples", "workers", "scripts", "alembic"]
+explicit_package_bases = true
+
+[[tool.mypy.overrides]]
+module = ["fakeredis.*", "asgi_lifespan.*", "greenlet.*", "aiokafka.*", "asyncpg.*", "aioboto3.*"]
+ignore_missing_imports = true
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-q"
+# A hung test (lock wait, stuck consumer or subprocess) fails after 60 s instead of hanging the run (SIGALRM).
+timeout = 60
+markers = [
+    "infra: needs running docker-compose services (skipped automatically when unreachable)",
+    "db: needs Postgres (throwaway DB per session); skipped if unreachable unless REQUIRE_DB=1, then it FAILS",
+    "s3: needs S3-compatible storage (SeaweedFS on :58333); skipped if unreachable unless REQUIRE_DB=1, then it FAILS",
+    "slow: large-volume tests (200 MB upload, memory profile); deselect with -m 'not slow'",
+    "kafka: needs the Kafka broker (compose profile messaging); skipped if unreachable unless REQUIRE_KAFKA=1",
+    "scan: needs clamd (compose profile scan); skipped when not running",
+    "nightly: statistical / timing checks; deselected in CI (-m 'not nightly'), run by the nightly workflow",
+]

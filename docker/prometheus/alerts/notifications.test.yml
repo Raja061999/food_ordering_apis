@@ -1,0 +1,34 @@
+# promtool unit tests: promtool test rules /a/notifications.test.yml
+rule_files: [notifications.yml]
+evaluation_interval: 15s
+tests:
+  - name: stuck SMS deliveries warn after 10 minutes; email at 0 stays silent
+    interval: 1m
+    input_series:
+      - series: 'notification_deliveries_stuck{instance="s",channel="sms"}'
+        values: "0x5 4x20"
+      - series: 'notification_deliveries_stuck{instance="s",channel="email"}'
+        values: "0x25"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: NotificationsStuck
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: NotificationsStuck
+        exp_alerts: [{exp_labels: {severity: warning, channel: sms}, exp_annotations: {summary: "sms notifications have been waiting over 10 minutes (outbox publisher / notifications worker)", runbook: "docs/FAILURE_MODES.md#notifications-stuck"}}]
+  - name: a failing provider warns; a few failures and sent messages do not
+    interval: 1m
+    input_series:
+      - series: 'notification_deliveries_total{instance="w",channel="whatsapp",outcome="unknown"}'
+        values: "0x10 0+3x20"
+      - series: 'notification_deliveries_total{instance="w",channel="email",outcome="sent"}'
+        values: "0+50x30"
+      - series: 'notification_deliveries_total{instance="w",channel="email",outcome="failed"}'
+        values: "0x10 1x20"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: NotificationProviderFailing
+        exp_alerts: []
+      - eval_time: 28m
+        alertname: NotificationProviderFailing
+        exp_alerts: [{exp_labels: {severity: warning, channel: whatsapp}, exp_annotations: {summary: "The whatsapp provider failed more than 20 sends in 15 minutes", runbook: "docs/FAILURE_MODES.md#notification-provider-failing"}}]

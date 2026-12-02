@@ -1,0 +1,78 @@
+# Phase 9b-1 (ADR 0041): rider tracking. Phase 9c-1 (ADR 0043): rider COD cash. Phase 9c-2a (ADR 0044): rider pay.
+# Phase 9c-2b-2 (ADR 0046): rider payouts at the bank.
+groups:
+  - name: delivery
+    rules:
+      - alert: RiderLocationPartitionMissing
+        # The partition-maintenance job keeps the next months of rider_locations ready; below 1, pings for next month
+        # would fail at the month boundary (no DEFAULT partition on purpose).
+        expr: max(rider_location_partitions_ahead) < 1
+        for: 1h
+        labels: {severity: critical}
+        annotations:
+          summary: "rider_locations has no partition for next month (job delivery.location_partitions)"
+          runbook: "docs/FAILURE_MODES.md#rider-location-partition-missing"
+      - alert: RiderCashVarianceSpike
+        # Deposits counted differently from the rider's balance: a few a day is normal (miscounts, change); a burst
+        # means a counting problem at a counter, or cash going missing. Short and over both count.
+        expr: sum(increase(rider_cash_variance_total[1h])) > 5
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "More than 5 rider cash deposit variances in the last hour"
+          runbook: "docs/FAILURE_MODES.md#rider-cash-variance-spike"
+      - alert: RiderCashHeldTooLong
+        # Riders holding COD cash longer than RIDER_CASH_MAX_HOLD_HOURS (gauge from the hourly delivery.cash_aging).
+        expr: max(riders_cash_held_too_long) > 0
+        for: 2h
+        labels: {severity: warning}
+        annotations:
+          summary: "Riders have held cash-on-delivery longer than allowed (job delivery.cash_aging)"
+          runbook: "docs/FAILURE_MODES.md#rider-cash-held-too-long"
+      - alert: RiderCashDrift
+        # The daily recount found stored balances or links that disagree with the ledger.
+        expr: max(rider_cash_drift) > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Rider cash balances disagree with the ledger (job delivery.cash_verify)"
+          runbook: "docs/FAILURE_MODES.md#rider-cash-drift"
+      - alert: RiderEarningsDrift
+        # The daily recount found earnings balances / pay periods that disagree with the ledger, an EARNING whose
+        # re-price differs (or names a card not in force at the finish), a deduction without its resolution, an
+        # adjustment without exactly one row, or a finished delivery neither paid nor waiting for a card.
+        expr: max(rider_earnings_drift) > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Rider earnings disagree with the ledger or the rate cards (job delivery.earnings_verify)"
+          runbook: "docs/FAILURE_MODES.md#rider-earnings-drift"
+      - alert: RiderEarningsWaitingForCard
+        # Finished deliveries parked in rider_earnings_pending because their outlet had no rate card in force: the
+        # riders are not paid for them until someone publishes a card covering them (gauge from the 10-minute
+        # delivery.earnings_pending sweep).
+        expr: max(rider_earnings_pending_oldest_seconds) > 3600
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Riders have deliveries waiting over an hour for a rate card (publish one for the outlet)"
+          runbook: "docs/FAILURE_MODES.md#rider-earnings-waiting-for-card"
+      - alert: RiderPayoutStuck
+        # 9c-2b-2: lines of payout batches approved over RIDER_PAYOUT_STUCK_ALERT_MINUTES ago still without the bank's
+        # answer (gauge from the 5-minute delivery.payouts_send job): the bank is down / slow / not configured (the
+        # cloud family has none yet), or the job is not running. The riders' money is held, not lost.
+        expr: max(rider_payout_lines_stuck) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Approved rider payouts have had no answer from the bank for over an hour (job delivery.payouts_send)"
+          runbook: "docs/FAILURE_MODES.md#rider-payout-stuck"
+      - alert: RiderPayoutFailures
+        # 9c-2b-2: the bank refused rider payouts (closed / invalid accounts). Each one's money went back to the
+        # rider's balance and the account is flagged; a burst means a bank-side problem or bad account data.
+        expr: sum(increase(rider_payout_lines_total{outcome="failed"}[1h])) > 3
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The bank refused more than 3 rider payouts in the last hour"
+          runbook: "docs/FAILURE_MODES.md#rider-payout-failures"

@@ -1,0 +1,47 @@
+# Nightly statistical checks (pytest marker `nightly`), e.g. "validate latency does not reveal whether a coupon code
+# exists" (tests/integration/test_coupon_timing.py). Timing on shared runners is noisy, so these never block a PR;
+# the blocking anti-enumeration gate is the identical-query-count test that runs in ci.yml.
+name: nightly
+
+on:
+  schedule:
+    - cron: "41 2 * * *"   # nightly 02:41 UTC
+  workflow_dispatch: {}
+
+jobs:
+  timing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgis/postgis:15-3.5
+        env:
+          POSTGRES_USER: food
+          POSTGRES_PASSWORD: food
+          POSTGRES_DB: food
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U food -d food" --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      REQUIRE_DB: "1"
+      ENV: test
+      DATABASE_URL: postgresql+asyncpg://food_app:food_app@localhost:5432/food
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://food:food@localhost:5432/food
+      JWT_ALGORITHM: HS256
+      JWT_HS_SECRETS: '{"customer": {"ci-cust": "ci-customer-secret-ci-customer-secret-00"}, "admin": {"ci-adm": "ci-admin-secret-ci-admin-secret-ci-admin-00"}}'
+      JWT_CUSTOMER_ACTIVE_KID: ci-cust
+      JWT_ADMIN_ACTIVE_KID: ci-adm
+      OTP_PEPPER_KEYS: '{"ci": "ci-pepper-ci-pepper-ci-pepper-ci-pepper-00"}'
+      OTP_PEPPER_ACTIVE_ID: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - name: Database roles + extensions (same script as docker-compose)
+        env:
+          PGPASSWORD: food
+        run: psql -h localhost -U food -d food -v ON_ERROR_STOP=1 -f docker/postgres/init/01-roles-and-extensions.sql
+      - name: Nightly checks
+        run: uv run pytest -rs -s -m nightly

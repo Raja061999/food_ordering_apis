@@ -1,0 +1,92 @@
+# CI: lint, types, and the full test suite against real Postgres (PostGIS) + Redis.
+# REQUIRE_DB=1 makes a missing database FAIL the run instead of silently skipping the `db` tests.
+# The route-coverage test (tests/unit/test_admin_route_permissions.py) runs here like every other test.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:15-3.5   # amd64 runners: the official image is fine here
+        env:
+          POSTGRES_USER: food
+          POSTGRES_PASSWORD: food
+          POSTGRES_DB: food
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U food -d food" --health-interval 5s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      REQUIRE_DB: "1"
+      ENV: test
+      DATABASE_URL: postgresql+asyncpg://food_app:food_app@localhost:5432/food
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://food:food@localhost:5432/food
+      REDIS_URL: redis://localhost:6379/0
+      TEST_REDIS_URL: redis://localhost:6379/15  # server subprocess in the memory-flat upload test
+      KAFKA_BOOTSTRAP_SERVERS: localhost:59092
+      REQUIRE_KAFKA: "1"   # Kafka tests FAIL (never skip) when the broker is missing
+      JWT_ALGORITHM: HS256
+      JWT_HS_SECRETS: '{"customer": {"ci-cust": "ci-customer-secret-ci-customer-secret-00"}, "admin": {"ci-adm": "ci-admin-secret-ci-admin-secret-ci-admin-00"}}'
+      JWT_CUSTOMER_ACTIVE_KID: ci-cust
+      JWT_ADMIN_ACTIVE_KID: ci-adm
+      OTP_PEPPER_KEYS: '{"ci": "ci-pepper-ci-pepper-ci-pepper-ci-pepper-00"}'
+      OTP_PEPPER_ACTIVE_ID: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - name: Lint
+        run: uv run ruff check . && uv run ruff format --check .
+      - name: Types
+        run: uv run mypy
+      - name: Database roles + extensions (same script as docker-compose)
+        env:
+          PGPASSWORD: food
+        run: psql -h localhost -U food -d food -v ON_ERROR_STOP=1 -f docker/postgres/init/01-roles-and-extensions.sql
+      - name: Migrations apply cleanly
+        run: uv run alembic upgrade head
+      - name: Kafka (single KRaft node, same image as docker-compose) + topics
+        run: |
+          docker run -d --name kafka -p 59092:9094 \
+            -e CLUSTER_ID=4L6g3nShT-eMCtK--X86sw -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+            -e KAFKA_LISTENERS=INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094 \
+            -e KAFKA_ADVERTISED_LISTENERS=INTERNAL://localhost:9092,EXTERNAL://localhost:59092 \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT \
+            -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL \
+            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+            -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 -e KAFKA_AUTO_CREATE_TOPICS_ENABLE=false \
+            -e KAFKA_NUM_PARTITIONS=3 apache/kafka:3.9.1
+          for i in $(seq 1 60); do (echo > /dev/tcp/localhost/59092) 2>/dev/null && break; sleep 1; done
+          for i in $(seq 1 10); do uv run python scripts/kafka_create_topics.py && break; sleep 3; done
+      - name: S3-compatible storage (SeaweedFS, same image + config as docker-compose)
+        # GitHub service containers cannot take a command, so start it here.
+        run: |
+          docker run -d --name s3 -p 58333:8333 \
+            -v "$PWD/docker/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro" \
+            chrislusf/seaweedfs:4.48 server -dir=/data -ip.bind=0.0.0.0 \
+            -master.volumeSizeLimitMB=256 -volume.max=200 -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
+          for i in $(seq 1 60); do curl -sf http://localhost:58333/healthz && break; sleep 1; done
+      - name: Tests (incl. route coverage, 200 MB upload, memory-flat streaming; REQUIRE_DB=1 -> nothing skips)
+        # `nightly` = statistical timing checks (.github/workflows/nightly.yml); `scan` = real-ClamAV cases, run by
+        # .github/workflows/clamav.yml with REQUIRE_CLAMAV=1. Deselected here so NOTHING skips in this job.
+        run: uv run pytest -rs -m "not nightly and not scan" --junitxml=junit.xml
+      - name: Required tests really ran (broker restart, promtool, kill -9 / SIGSTOP; never silently skipped)
+        if: always()
+        run: uv run python scripts/ci_required_tests.py junit.xml
+      - name: Keep the JUnit report (evidence of what ran)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit
+          path: junit.xml

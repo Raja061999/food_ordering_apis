@@ -1,0 +1,42 @@
+# Alert rules for the checkout saga (ADR 0011).
+# Validate: docker run --rm -v "$PWD/docker/prometheus/alerts:/a:ro" --entrypoint promtool prom/prometheus:v3.13.4 check rules /a/checkout.yml
+groups:
+  - name: checkout
+    rules:
+      - alert: CheckoutSagaDeadlocks
+        # A deadlock victim is retried in place, so customers may not notice; it is still a lock-order bug.
+        expr: sum(increase(checkout_saga_step_retries_total{reason="deadlock_detected"}[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Checkout saga steps hit {{ $value }} deadlocks in 10 minutes: a lock-order regression"
+          runbook: "docs/CONCURRENCY.md#phase-5b-1-checkout-saga-adr-0011--0021"
+      - alert: CheckoutSagaFailureRateHigh
+        # Compensations other than the expected business ones (coupon races, edited carts) mean something is broken.
+        expr: |
+          sum(rate(checkout_saga_outcomes_total{outcome="FAILED",failure="DEADLINE_EXCEEDED"}[15m]))
+            / clamp_min(sum(rate(checkout_saga_outcomes_total[15m])), 1e-9) > 0.02
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "More than 2 % of checkouts end past their deadline (stuck steps; is the recovery job running?)"
+          runbook: "docs/adr/0011-saga-orchestration.md"
+      - alert: CheckoutWithoutRedisLock
+        expr: sum(increase(checkout_lock_unavailable_total[5m])) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Checkouts are running without the Redis lock (Redis unreachable): still correct, more 409s"
+      - alert: PaymentLateCaptureNeedsRefund
+        # 5b-2: a payment captured AFTER its checkout gave up is kept (capture wins) and flagged needs_refund.
+        # 6a: the payments.refunds job refunds it automatically; RefundsFailing / RefundsBlocked cover the rest.
+        expr: sum(increase(payment_late_captures_total[30m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} payment(s) captured after their checkout failed: being refunded automatically"
+          runbook: "docs/FAILURE_MODES.md"
+      - alert: PaymentGatewayUnavailable
+        expr: sum(increase(checkout_saga_outcomes_total{failure="PAYMENT_GATEWAY_UNAVAILABLE"}[5m])) > 3
+        labels: {severity: critical}
+        annotations:
+          summary: "Online checkouts are failing: the payment provider is unavailable (breaker open?)"
+          runbook: "docs/adr/0022-payment-gateway-port.md"

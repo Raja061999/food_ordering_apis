@@ -1,0 +1,54 @@
+# promtool unit tests: promtool test rules /a/checkout.test.yml
+rule_files: [checkout.yml]
+evaluation_interval: 15s
+tests:
+  - name: one deadlock retry fires the lock-order alert; lock waits do not
+    interval: 1m
+    input_series:
+      - series: 'checkout_saga_step_retries_total{instance="a",reason="lock_not_available"}'
+        values: "0 5 10 15 20"
+      - series: 'checkout_saga_step_retries_total{instance="a",reason="deadlock_detected"}'
+        values: "0 0 0 1 1"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: CheckoutSagaDeadlocks
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: CheckoutSagaDeadlocks
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "Checkout saga steps hit 1 deadlocks in 10 minutes: a lock-order regression", runbook: "docs/CONCURRENCY.md#phase-5b-1-checkout-saga-adr-0011--0021"}}]
+  - name: business failures (coupon races) do not count; deadline failures do
+    interval: 1m
+    input_series:
+      - series: 'checkout_saga_outcomes_total{instance="a",outcome="COMPLETED",failure=""}'
+        values: "0+100x40"
+      - series: 'checkout_saga_outcomes_total{instance="a",outcome="FAILED",failure="COUPON_LIMIT_REACHED"}'
+        values: "0+20x40"
+      - series: 'checkout_saga_outcomes_total{instance="a",outcome="FAILED",failure="DEADLINE_EXCEEDED"}'
+        values: "0x20 0+5x20"
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: CheckoutSagaFailureRateHigh
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CheckoutSagaFailureRateHigh
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: {summary: "More than 2 % of checkouts end past their deadline (stuck steps; is the recovery job running?)", runbook: "docs/adr/0011-saga-orchestration.md"}}]
+  - name: a late capture always pages; a down provider pages after a few failed checkouts
+    interval: 1m
+    input_series:
+      - series: 'payment_late_captures_total{instance="w"}'
+        values: "0 0 1 1"
+      - series: 'checkout_saga_outcomes_total{instance="a",outcome="FAILED",failure="PAYMENT_GATEWAY_UNAVAILABLE"}'
+        values: "0 0 2 6"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PaymentLateCaptureNeedsRefund
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PaymentLateCaptureNeedsRefund
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: {summary: "1 payment(s) captured after their checkout failed: being refunded automatically", runbook: "docs/FAILURE_MODES.md"}}]
+      - eval_time: 2m
+        alertname: PaymentGatewayUnavailable
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PaymentGatewayUnavailable
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: {summary: "Online checkouts are failing: the payment provider is unavailable (breaker open?)", runbook: "docs/adr/0022-payment-gateway-port.md"}}]
